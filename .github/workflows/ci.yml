@@ -1,0 +1,37 @@
+name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: ShellCheck (blocking, warning level and above)
+        run: |
+          sudo apt-get install -y shellcheck >/dev/null
+          shellcheck -S warning -s bash -x scripts/*.sh skills/openai-consult/bin/codex-consult tests/*.sh tests/*/*.sh
+  test:
+    name: test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux,          os: ubuntu-latest,  experimental: false }
+          - { name: macos-arm64,    os: macos-latest,   experimental: false }
+          - { name: macos-intel,    os: macos-15-intel, experimental: false }
+          - { name: windows-gitbash, os: windows-latest, experimental: false }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Deterministic tests (mock CLIs; no credentials, no network, no live model calls)
+        run: env -u OPENAI_API_KEY -u CODEX_API_KEY bash tests/run_all.sh

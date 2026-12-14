@@ -1,0 +1,545 @@
+#!/usr/bin/env bash
+# codex-consult: guarded wrapper around `codex exec` for the openai-consult skill.
+# Part of claude-openai-bridge (unofficial community project, MIT).
+# Subcommands: preflight | run | deliver | cleanup | version
+set -u
+umask 077
+
+BRIDGE_VERSION="1.0.0"
+DEFAULT_TIMEOUT="${CODEX_CONSULT_TIMEOUT:-600}"
+MAX_PROMPT_BYTES=200000
+MAX_EVIDENCE_BYTES=1048576
+MARKER=".openai-consult-marker"
+
+die() { echo "ERROR: $*" >&2; exit "${2:-2}"; }
+sha() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 | cut -d' ' -f1; else sha256sum | cut -d' ' -f1; fi; }
+
+# ---------------------------------------------------------------- platform
+# plat_from UNAME_S PROC_VERSION_TEXT -> posix | linux | wsl | windows   (pure; unit-tested)
+plat_from() {
+  case "$1" in
+    MINGW*|MSYS*|CYGWIN*) echo windows;;
+    Linux) case "$2" in *icrosoft*|*WSL*) echo wsl;; *) echo linux;; esac;;
+    *) echo posix;;
+  esac
+}
+plat() {
+  if [ -n "${CODEX_CONSULT_FORCE_PLATFORM:-}" ]; then echo "$CODEX_CONSULT_FORCE_PLATFORM"; return; fi
+  plat_from "$(uname -s)" "$(cat /proc/version 2>/dev/null)"
+}
+# launcher_problem PLATFORM CODEX_PATH -> prints a reason and returns 0 if the launcher is unsafe/unsupported
+launcher_problem() {
+  case "$1:$2" in
+    windows:*.cmd|windows:*.CMD|windows:*.bat|windows:*.BAT)
+      echo "codex resolves to a .cmd/.bat shim ($2); cmd.exe re-parses arguments, which is unsafe for prompts. Install Codex so an extensionless/.exe launcher is first on PATH (npm's 'codex' shell shim or codex.exe)."; return 0;;
+    wsl:/mnt/*)
+      echo "codex resolves to a Windows binary ($2) from inside WSL. Install the Linux Codex CLI inside WSL."; return 0;;
+  esac
+  return 1
+}
+# native_path P -> Windows-style path for native executables on Windows, unchanged elsewhere
+native_path() {
+  if [ "$(plat)" = windows ] && command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi
+}
+codex_home() {
+  if [ -n "${CODEX_HOME:-}" ]; then printf '%s' "$CODEX_HOME"
+  elif [ "$(plat)" = windows ] && [ -n "${USERPROFILE:-}" ] && command -v cygpath >/dev/null 2>&1; then printf '%s/.codex' "$(cygpath -u "$USERPROFILE")"
+  else printf '%s/.codex' "$HOME"; fi
+}
+
+# ---------------------------------------------------------------- preflight
+preflight() {
+  local fail=0 name val cfg
+  if ! command -v codex >/dev/null 2>&1; then
+    echo "FAIL: codex CLI not found on PATH (install: https://developers.openai.com/codex/cli)"; return 2
+  fi
+  echo "OK: codex found ($(codex --version 2>/dev/null | head -1))"
+  local lp; if lp="$(launcher_problem "$(plat)" "$(command -v codex)")"; then echo "FAIL: $lp"; return 2; fi
+  if [ "$(plat)" != windows ] && ! command -v perl >/dev/null 2>&1; then echo "FAIL: perl not found (needed for the timeout wrapper); install perl"; return 2; fi
+
+  # Capability check: every flag the wrapper relies on must exist.
+  local help; help="$(codex exec --help 2>&1)"
+  for f in --sandbox --skip-git-repo-check --cd --ephemeral --output-last-message --config; do
+    case "$help" in *"$f"*) ;; *) echo "FAIL: codex exec lacks required flag $f (upgrade Codex CLI)"; fail=1;; esac
+  done
+  [ $fail -eq 0 ] && echo "OK: required codex exec flags present"
+
+  # Billing overrides: any of these can route usage to separately billed API access.
+  for name in OPENAI_API_KEY CODEX_API_KEY OPENAI_BASE_URL OPENAI_API_BASE AZURE_OPENAI_API_KEY OPENAI_ORG_ID OPENAI_ORGANIZATION; do
+    eval "val=\${$name-}"
+    if [ -n "$val" ]; then echo "FAIL: unsafe billing override: environment variable $name is set (value not shown). Unset it for this session."; fail=1; fi
+  done
+  cfg="$(codex_home)/config.toml"
+  if [ -f "$cfg" ]; then
+    if grep -Eq '^[[:space:]]*preferred_auth_method[[:space:]]*=[[:space:]]*"?apikey' "$cfg"; then
+      echo "FAIL: unsafe billing override: $cfg sets preferred_auth_method=apikey"; fail=1; fi
+    if grep -Eq '^[[:space:]]*forced_login_method[[:space:]]*=[[:space:]]*"?api' "$cfg"; then
+      echo "FAIL: unsafe billing override: $cfg sets forced_login_method to API"; fail=1; fi
+    if grep -Eq '^[[:space:]]*model_provider[[:space:]]*=' "$cfg" && ! grep -Eq '^[[:space:]]*model_provider[[:space:]]*=[[:space:]]*"openai"' "$cfg"; then
+      echo "FAIL: unsafe billing override: $cfg selects a non-default model_provider"; fail=1; fi
+    if grep -Eq '^[[:space:]]*openai_base_url[[:space:]]*=' "$cfg"; then
+      echo "FAIL: unsafe billing override: $cfg sets openai_base_url"; fail=1; fi
+  fi
+  [ $fail -eq 0 ] && echo "OK: no billing overrides detected (environment + $cfg)"
+
+  local st; st="$(codex login status 2>&1 | head -3)"
+  case "$st" in
+    *"Logged in using ChatGPT"*) echo "OK: authenticated via ChatGPT subscription";;
+    *"API key"*|*"api key"*) echo "FAIL: Codex is authenticated with an API key (separately billed). Run: codex logout && codex login (choose ChatGPT)"; fail=1;;
+    *) echo "FAIL: not logged in with ChatGPT. Run: codex login"; fail=1;;
+  esac
+  [ $fail -eq 0 ] && return 0 || return 2
+}
+
+# ---------------------------------------------------------------- helpers
+git_state() { # prints HEAD + hash of porcelain status for a directory, or "not-a-git-repo"
+  local d="$1" head st
+  if git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    head="$(git -C "$d" rev-parse HEAD 2>/dev/null || echo no-commits)"
+    st="$(git -C "$d" status --porcelain=v1 --untracked-files=all 2>/dev/null | sha)"
+    echo "$(git -C "$d" rev-parse --abbrev-ref HEAD 2>/dev/null) $head $st"
+  else echo "not-a-git-repo"; fi
+}
+
+secret_filename() {
+  case "$(basename "$1")" in
+    .env|.env.*|*.pem|*.key|*.p12|*.pfx|id_rsa*|id_ed25519*|.npmrc|.netrc|.pypirc|credentials*|*secret*|auth.json|*.keystore|*.kdbx) return 0;; esac
+  return 1
+}
+secret_content() {
+  grep -Eqs -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' -e 'AKIA[0-9A-Z]{16}' -e 'sk-[A-Za-z0-9_-]{20,}' \
+    -e 'gh[pousr]_[A-Za-z0-9]{30,}' -e 'xox[abprs]-[A-Za-z0-9-]{10,}' -e 'eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{15,}\.' "$1"
+}
+
+# Run a command in its own process group with a hard timeout. Kills only that group.
+run_bounded() { # run_bounded SECONDS cmd args...
+  if [ "$(plat)" = windows ]; then run_bounded_win "$@"; else run_bounded_posix "$@"; fi
+}
+# Windows (Git Bash/MSYS): no reliable POSIX process groups; poll and kill the Windows process tree of OUR child only.
+win_descendants() { # MSYS pids of all descendants of $1 (from the MSYS process table; MSYS-only)
+  [ -r "/proc/$1/winpid" ] || return 0
+  ps -e 2>/dev/null | awk -v r="$1" 'NR>1 && $1 ~ /^[0-9]+$/ {par[$1]=$2}
+    END { list[r]=1; ch=1; while (ch) { ch=0; for (k in par) if (!(k in list) && (par[k] in list)) { list[k]=1; ch=1 } }
+          for (k in list) if (k != r) print k }'
+}
+win_kill_tree() { # win_kill_tree MSYS_PID : kill OUR child, its MSYS descendants and its Windows process tree
+  local kids k wp; kids="$(win_descendants "$1")"
+  wp="$(cat "/proc/$1/winpid" 2>/dev/null)"; wp="${wp:-$1}"
+  taskkill //PID "$wp" //T //F >/dev/null 2>&1
+  for k in $kids; do kill -KILL "$k" 2>/dev/null; done
+  kill -KILL "$1" 2>/dev/null
+}
+run_bounded_win() {
+  local t="$1"; shift
+  "$@" & local pid=$! start=$SECONDS rc
+  trap 'win_kill_tree "$pid"; exit 130' INT TERM
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ $((SECONDS - start)) -ge "$t" ]; then win_kill_tree "$pid"; wait "$pid" 2>/dev/null; trap - INT TERM; return 124; fi
+    sleep 1
+  done
+  wait "$pid"; rc=$?; trap - INT TERM
+  return $rc
+}
+run_bounded_posix() {
+  local t="$1"; shift
+  perl -e '
+    my ($t,@c)=@ARGV; my $pid=fork(); die "fork: $!" unless defined $pid;
+    if(!$pid){ setpgrp(0,0); exec @c or exit 127 }
+    my $kill=sub{ kill "TERM",-$pid; select(undef,undef,undef,3); kill "KILL",-$pid; waitpid($pid,0); };
+    $SIG{ALRM}=sub{ $kill->(); exit 124 };
+    $SIG{INT}=$SIG{TERM}=sub{ $kill->(); exit 130 };
+    alarm $t; waitpid($pid,0); my $s=$?; alarm 0;
+    kill "TERM",-$pid; select(undef,undef,undef,0.3); kill "KILL",-$pid;  # reap stragglers left in OUR group only
+    exit(($s & 127) ? 128+($s & 127) : ($s >> 8));
+  ' "$t" "$@"
+}
+
+# ---------------------------------------------------------------- run
+run() {
+  local mode="" effort="medium" timeout="$DEFAULT_TIMEOUT" cwd="$PWD" pfile="" evidence=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --mode) mode="${2:-}"; shift 2;;
+      --effort) effort="${2:-}"; shift 2;;
+      --timeout) timeout="${2:-}"; shift 2;;
+      --cwd) cwd="${2:-}"; shift 2;;
+      --prompt-file) pfile="${2:-}"; shift 2;;
+      --evidence) evidence+=("${2:-}"); shift 2;;
+      *) die "unknown option: $1";;
+    esac
+  done
+  case "$mode" in read|artifact) ;; *) die "--mode must be read or artifact";; esac
+  case "$effort" in low|medium|high) ;; *) die "--effort must be low, medium or high";; esac
+  case "$timeout" in ''|*[!0-9]*) die "--timeout must be integer seconds";; esac
+  [ "$timeout" -ge 1 ] || die "--timeout must be >= 1"
+  [ -d "$cwd" ] || die "--cwd is not a directory: $cwd"
+  [ -f "$pfile" ] || die "--prompt-file missing"
+  [ "$(wc -c < "$pfile")" -le $MAX_PROMPT_BYTES ] || die "prompt exceeds $MAX_PROMPT_BYTES bytes; trim the context"
+  cwd="$(cd "$cwd" && pwd -P)"
+  if [ "$cwd" = "/" ] || [ "$cwd" = "$(cd "$HOME" 2>/dev/null && pwd -P)" ]; then die "refusing to consult with / or \$HOME as the project root; cd into the project"; fi
+
+  preflight || { echo "ABORT: preflight failed; Codex was not invoked." >&2; exit 2; }
+
+  local tmpbase="${TMPDIR:-/tmp}"; tmpbase="$(cd "$tmpbase" 2>/dev/null && pwd -P)" || die "TMPDIR is not a directory"
+  local run; run="$(mktemp -d "$tmpbase/openai-consult.XXXXXXXX")" || die "cannot create temp dir"
+  chmod 700 "$run"; : > "$run/$MARKER"; mkdir -m 700 "$run/logs"
+  local prompt_copy="$run/prompt.txt"; cp -- "$pfile" "$prompt_copy"; chmod 600 "$prompt_copy"
+
+  local workdir sandbox
+  local -a extra=()
+  if [ "$mode" = read ]; then
+    workdir="$cwd"; sandbox="read-only"
+  else
+    workdir="$run/workspace"; sandbox="workspace-write"; mkdir -m 700 "$workdir"
+    case "$workdir/" in "$cwd"/*) die "artifact workspace would be inside the project ($cwd); set TMPDIR elsewhere";; esac
+    extra+=(--skip-git-repo-check)
+    local e dest
+    if [ ${#evidence[@]} -gt 0 ]; then mkdir -m 700 "$workdir/evidence"; fi
+    for e in ${evidence[@]+"${evidence[@]}"}; do
+      [ -f "$e" ] && [ ! -L "$e" ] || { rm -rf "$run"; die "evidence must be a regular file (no symlinks): $e"; }
+      secret_filename "$e" && { rm -rf "$run"; die "refusing evidence with secret-like filename: $e"; }
+      [ "$(wc -c < "$e")" -le $MAX_EVIDENCE_BYTES ] || { rm -rf "$run"; die "evidence too large (>1MiB): $e"; }
+      secret_content "$e" && { rm -rf "$run"; die "refusing evidence that appears to contain a credential: $e"; }
+      dest="$workdir/evidence/$(basename "$e")"
+      [ ! -e "$dest" ] || { rm -rf "$run"; die "duplicate evidence basename: $(basename "$e")"; }
+      cp -- "$e" "$dest"; chmod 600 "$dest"
+    done
+  fi
+  [ "$mode" = read ] && ! git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1 && extra+=(--skip-git-repo-check)
+
+  local before after; before="$(git_state "$cwd")"
+  local prompt; prompt="$(cat "$prompt_copy")"
+  local last="$run/last-message.txt" out="$run/logs/stdout.log" err="$run/logs/stderr.log"
+  : > "$out"; : > "$err"; chmod 600 "$out" "$err"
+
+  local start rc; start="$(date +%s)"
+  run_bounded "$timeout" codex exec --ephemeral --sandbox "$sandbox" -C "$(native_path "$workdir")" \
+    -c 'approval_policy="never"' -c "model_reasoning_effort=\"$effort\"" \
+    --output-last-message "$(native_path "$last")" ${extra[@]+"${extra[@]}"} -- "$prompt" </dev/null >"$out" 2>"$err"
+  rc=$?
+  after="$(git_state "$cwd")"
+
+  echo "mode=$mode sandbox=$sandbox effort=$effort timeout=${timeout}s"
+  echo "exit_code=$rc elapsed=$(( $(date +%s) - start ))s"
+  echo "run_dir=$run"
+  echo "last_message=$last"
+  echo "stdout_log=$out"
+  echo "stderr_log=$err"
+  [ "$mode" = artifact ] && echo "workspace=$workdir"
+  if [ "$before" = "$after" ]; then echo "repo_integrity=unchanged ($before)"
+  else echo "repo_integrity=CHANGED before=[$before] after=[$after]"; fi
+  [ "$mode" = artifact ] && validate_artifacts "$workdir"
+  if [ $rc -eq 124 ]; then echo "RESULT: TIMEOUT after ${timeout}s; consultation process group terminated. Not retrying; await user direction."
+  elif [ $rc -ne 0 ]; then
+    echo "RESULT: FAILED (codex exit $rc). Not retrying; await user direction."
+    if grep -Eiq 'usage limit|rate.?limit|quota|try again (later|in)' "$err" "$out" 2>/dev/null; then echo "HINT: subscription usage limit or rate limit reached; wait for reset (do not switch to API billing)."; fi
+    if grep -Eiq 'not logged in|unauthorized|401|token.*(expired|invalid)' "$err" "$out" 2>/dev/null; then echo "HINT: authentication problem; run: codex login"; fi
+  elif [ ! -s "$last" ]; then echo "RESULT: FAILED (codex exited 0 but produced no final message)"; rc=3
+  else echo "RESULT: OK"; fi
+  [ "$before" = "$after" ] || rc=4
+  exit $rc
+}
+
+validate_artifacts() {
+  local ws="$1" f n=0
+  while IFS= read -r f; do
+    n=$((n+1)); echo "artifact=$f ($(wc -c < "$f") bytes)"
+    case "$f" in
+      *.html|*.htm)
+        grep -Eiq '<html|<!doctype html' "$f" || echo "artifact_warning=$f lacks an <html> element"
+        if grep -Eiq '(src|href)=["'\'']https?://' "$f"; then echo "artifact_warning=$f references external http(s) resources (not standalone)"; fi;;
+    esac
+  done < <(find "$ws" -type f -not -path "$ws/evidence/*" 2>/dev/null | sort)
+  [ $n -gt 0 ] || echo "artifact_warning=no files were produced in workspace"
+}
+
+cleanup() {
+  local d="${1:-}"
+  while [ "${#d}" -gt 1 ] && [ "${d%/}" != "$d" ]; do d="${d%/}"; done
+  [ -n "$d" ] && [ -d "$d" ] && [ ! -L "$d" ] || die "not a directory: $d"
+  case "$(basename "$d")" in openai-consult.*) ;; *) die "refusing: not an openai-consult run dir";; esac
+  [ -f "$d/$MARKER" ] || die "refusing: marker file missing"
+  rm -rf "$d" && echo "removed $d"
+}
+
+# ---------------------------------------------------------------- deliver
+# Controlled delivery of artifact files from an isolated run workspace into the project.
+# Codex never writes to the project; this deterministic step does, and only for files the
+# caller names explicitly. The whole plan is validated before anything is modified, the
+# apply step is all-or-nothing with rollback, and Git is only ever read, never written.
+MAX_DELIVER_FILES=200
+MAX_DELIVER_FILE_BYTES=5242880
+D_SRC=(); D_DEST=(); D_ACT=(); D_SHA=(); D_FP=(); D_DIRTY=()   # the delivery plan (parallel arrays)
+D_CF=(); D_CD=(); D_RD=(); D_RB=(); D_RS=()                      # undo log for rollback
+
+refuse() { echo "RESULT: REFUSED - $*"; echo "Nothing was modified."; exit 2; }
+need_approval() { echo "RESULT: NEEDS_APPROVAL - $*"; echo "Nothing was modified."; exit 3; }
+file_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+file_sha() { sha < "$1"; }
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+in_list() { local x="$1" i; shift; for i in "$@"; do [ "$i" = "$x" ] && return 0; done; return 1; }
+
+# safe_relpath P: 0 if P is a clean relative path (no traversal, absolute, drive, backslash, control or odd components)
+safe_relpath() {
+  local p="$1" c; local -a parts
+  [ -n "$p" ] && [ "${#p}" -le 240 ] || return 1
+  case "$p" in /*|*/|*//*|*\\*|*:*|*[[:cntrl:]]*) return 1;; esac
+  IFS=/ read -r -a parts <<< "$p"
+  for c in "${parts[@]}"; do
+    case "$c" in ''|.|..|*.|*' ') return 1;; esac
+  done
+  return 0
+}
+# protected_dest P: 0 if the path touches Git metadata, CI/editor/tool config, or looks like a secret
+protected_dest() {
+  local c lc; local -a parts
+  IFS=/ read -r -a parts <<< "$1"
+  for c in "${parts[@]}"; do
+    lc="$(lower "$c")"
+    case "$lc" in
+      .git*|git~*|.claude|.codex|.vscode|.idea|.husky|.circleci|.devcontainer|.ssh|.aws|.gnupg|.env|.env.*|.npmrc|.netrc|.pypirc) return 0;;
+    esac
+  done
+  secret_filename "$1"
+}
+# path_problem ROOT REL: prints a reason and returns 1 if any existing component of ROOT/REL is a symlink/junction,
+# resolves outside ROOT, is a nested repository, or the final entry exists but is not a regular file
+path_problem() {
+  local root="$1" rel="$2" cur="$1" acc="" c real n i=0; local -a parts
+  IFS=/ read -r -a parts <<< "$rel"; n=${#parts[@]}
+  for c in "${parts[@]}"; do
+    i=$((i+1)); cur="$cur/$c"; acc="$acc/$c"
+    if [ -L "$cur" ]; then echo "symbolic link in path: ${acc#/}"; return 1; fi
+    [ -e "$cur" ] || return 0
+    if [ "$i" -lt "$n" ]; then
+      [ -d "$cur" ] || { echo "not a directory: ${acc#/}"; return 1; }
+      real="$(cd "$cur" 2>/dev/null && pwd -P)" || { echo "cannot resolve: ${acc#/}"; return 1; }
+      [ "$real" = "$root$acc" ] || { echo "path resolves elsewhere (symlink or junction): ${acc#/}"; return 1; }
+      [ ! -e "$cur/.git" ] || { echo "nested repository or submodule: ${acc#/}"; return 1; }
+    else
+      [ -f "$cur" ] || { echo "exists but is not a regular file: ${acc#/}"; return 1; }
+    fi
+  done
+  return 0
+}
+dest_fp() { # dest_fp ROOT REL -> absent | file:<sha>:<mode> | special
+  local f="$1/$2"
+  if [ -e "$f" ] || [ -L "$f" ]; then
+    if [ -f "$f" ] && [ ! -L "$f" ]; then echo "file:$(file_sha "$f"):$(file_mode "$f")"; else echo special; fi
+  else echo absent; fi
+}
+dest_dirty() { # 0 if the project has uncommitted, untracked or ignored state at REL (or cannot tell: not a git repo)
+  git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+  [ -n "$(git -C "$1" status --porcelain=v1 --untracked-files=all --ignored=matching -- "$2" 2>/dev/null)" ]
+}
+# repo_snapshot CWD: canonical record of branch, HEAD, index and every dirty path with its content hash
+repo_snapshot() {
+  local cwd="$1" root
+  if ! git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo "not-a-git-repo"; return 0; fi
+  root="$(git -C "$cwd" rev-parse --show-toplevel)"
+  echo "head=$(git -C "$cwd" rev-parse HEAD 2>/dev/null || echo no-commits)"
+  echo "branch=$(git -C "$cwd" symbolic-ref -q HEAD 2>/dev/null || echo detached)"
+  echo "index=$(git -C "$cwd" ls-files -s | sha)"
+  git -C "$cwd" status --porcelain=v1 -z --untracked-files=all | {
+    local rec x p h skip=0
+    while IFS= read -r -d '' rec; do
+      if [ "$skip" = 1 ]; then skip=0; continue; fi
+      x="${rec:0:2}"; p="${rec:3}"
+      case "$x" in R*|C*|?R|?C) skip=1;; esac
+      if [ -L "$root/$p" ]; then h="link:$(readlink "$root/$p")"; elif [ -f "$root/$p" ]; then h="$(file_sha "$root/$p")"; else h=absent; fi
+      printf 'path\t%s\t%s\t%s\n' "$x" "$p" "$h"
+    done
+  } | sort
+}
+
+# recheck_item I CWD: 0 if destination I is exactly as it was when the plan was validated
+recheck_item() {
+  local i="$1" cwd="$2" d dirty=0
+  d="${D_DEST[$i]}"
+  path_problem "$cwd" "$d" >/dev/null || return 1
+  [ "$(dest_fp "$cwd" "$d")" = "${D_FP[$i]}" ] || return 1
+  if [ "${D_FP[$i]}" != absent ]; then dest_dirty "$cwd" "$d" && dirty=1; fi
+  [ "$dirty" = "${D_DIRTY[$i]}" ]
+}
+after_plan_hook() { :; }       # test seam: runs between plan validation and the first write
+after_item_hook() { return 0; } # test seam: runs after each item is written; non-zero simulates a failure
+
+# deliver_rollback: undo exactly what this delivery did (restore backups, remove created files/dirs). Never uses git.
+deliver_rollback() {
+  local ok=0 i f tmp
+  i=${#D_RD[@]}
+  while [ "$i" -gt 0 ]; do
+    i=$((i-1)); f="${D_RD[$i]}"
+    if tmp="$(mktemp "$(dirname "$f")/.codex-consult.XXXXXX")" && cp -p "${D_RB[$i]}" "$tmp" && mv -f "$tmp" "$f" && [ "$(file_sha "$f")" = "${D_RS[$i]}" ]; then :
+    else rm -f "$tmp" 2>/dev/null; echo "rollback_manual=restore $f from ${D_RB[$i]}"; ok=1; fi
+  done
+  i=${#D_CF[@]}
+  while [ "$i" -gt 0 ]; do i=$((i-1)); rm -f "${D_CF[$i]}" || { echo "rollback_manual=remove ${D_CF[$i]}"; ok=1; }; done
+  i=${#D_CD[@]}
+  while [ "$i" -gt 0 ]; do i=$((i-1)); rmdir "${D_CD[$i]}" 2>/dev/null || { [ ! -d "${D_CD[$i]}" ] || { echo "rollback_manual=remove directory ${D_CD[$i]}"; ok=1; }; }; done
+  return $ok
+}
+deliver_fail() { # deliver_fail REASON BACKUPDIR: roll back and exit 6
+  echo "RESULT: FAILED - $1"
+  if deliver_rollback; then echo "rollback=complete"; else echo "rollback=INCOMPLETE (backups kept in $2)"; fi
+  exit 6
+}
+
+deliver() {
+  umask 022
+  local from="" cwd="$PWD" to="" dry=0 expect="" a n i j s d act
+  local -a srcs=() dsts=() upd=() dirty=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --from) [ $# -ge 2 ] || die "--from needs a value"; from="$2"; shift 2;;
+      --cwd) [ $# -ge 2 ] || die "--cwd needs a value"; cwd="$2"; shift 2;;
+      --to) [ $# -ge 2 ] || die "--to needs a value"; to="$2"; shift 2;;
+      --file) [ $# -ge 2 ] || die "--file needs a value"
+              case "$2" in *=*) srcs+=("${2%%=*}"); dsts+=("${2#*=}");; *) srcs+=("$2"); dsts+=("");; esac; shift 2;;
+      --update) [ $# -ge 2 ] || die "--update needs a value"; upd+=("$2"); shift 2;;
+      --accept-dirty) [ $# -ge 2 ] || die "--accept-dirty needs a value"; dirty+=("$2"); shift 2;;
+      --expect-plan) [ $# -ge 2 ] || die "--expect-plan needs a value"; expect="$2"; shift 2;;
+      --dry-run) dry=1; shift;;
+      *) die "unknown option: $1";;
+    esac
+  done
+  [ ${#srcs[@]} -gt 0 ] || refuse "no --file given; name each artifact file to deliver (nothing is delivered by default)"
+  [ ${#srcs[@]} -le $MAX_DELIVER_FILES ] || refuse "more than $MAX_DELIVER_FILES files"
+  [ -d "$cwd" ] || refuse "--cwd is not a directory: $cwd"
+  cwd="$(cd "$cwd" && pwd -P)"
+  if [ "$cwd" = "/" ] || [ "$cwd" = "$(cd "$HOME" 2>/dev/null && pwd -P)" ]; then refuse "/ or \$HOME is not a valid project root; cd into the project"; fi
+  [ -n "$from" ] && [ -d "$from" ] && [ ! -L "$from" ] || refuse "--from must be an artifact run directory"
+  case "$(basename "$from")" in openai-consult.*) ;; *) refuse "--from is not an openai-consult run directory";; esac
+  [ -f "$from/$MARKER" ] || refuse "run directory marker missing"
+  [ -d "$from/workspace" ] && [ ! -L "$from/workspace" ] || refuse "run has no artifact workspace (was it an artifact-mode run?)"
+  local ws; ws="$(cd "$from/workspace" && pwd -P)"
+  case "$ws/" in "$cwd"/*|"$cwd/") refuse "artifact workspace is inside the project; refusing";; esac
+  if [ -n "$to" ]; then safe_relpath "$to" || refuse "unsafe --to path: $to"; fi
+  for a in ${upd[@]+"${upd[@]}"} ${dirty[@]+"${dirty[@]}"}; do safe_relpath "$a" || refuse "unsafe path in --update/--accept-dirty: $a"; done
+
+  # ---- 1. build and validate the complete plan (read-only)
+  local conflicts=() isgit=0 prefix="" problem total=0 sz
+  git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1 && { isgit=1; prefix="$(git -C "$cwd" rev-parse --show-prefix)"; }
+  D_SRC=(); D_DEST=(); D_ACT=(); D_SHA=(); D_FP=(); D_DIRTY=()
+  i=0; n=${#srcs[@]}
+  while [ "$i" -lt "$n" ]; do
+    s="${srcs[$i]}"; d="${dsts[$i]}"
+    safe_relpath "$s" || refuse "unsafe artifact path: $s"
+    case "$s" in evidence|evidence/*|logs|logs/*|"$MARKER"|prompt.txt|last-message.txt) refuse "not an artifact file (internal/evidence): $s";; esac
+    if [ -z "$d" ]; then [ -n "$to" ] || refuse "no destination for $s; use --file SRC=DEST or --to DIR"; d="$to/$s"; fi
+    safe_relpath "$d" || refuse "unsafe destination path: $d"
+    protected_dest "$d" && refuse "protected destination (Git metadata, tool/CI config or secret-like name): $d"
+    secret_filename "$s" && refuse "secret-like artifact filename: $s"
+    problem="$(path_problem "$ws" "$s")" || refuse "artifact $s: $problem"
+    [ -f "$ws/$s" ] && [ ! -L "$ws/$s" ] || refuse "artifact is missing or not a regular file: $s"
+    sz="$(wc -c < "$ws/$s")"
+    [ "$sz" -le $MAX_DELIVER_FILE_BYTES ] || refuse "artifact too large (>5 MiB): $s"
+    total=$((total+sz))
+    secret_content "$ws/$s" && refuse "artifact appears to contain a credential: $s"
+    problem="$(path_problem "$cwd" "$d")" || refuse "destination $d: $problem"
+    D_SRC[i]="$s"; D_DEST[i]="$d"; D_SHA[i]="$(file_sha "$ws/$s")"; D_FP[i]="$(dest_fp "$cwd" "$d")"; D_DIRTY[i]=0
+    if [ "${D_FP[$i]}" = absent ]; then act=create
+    elif [ "${D_FP[$i]%%:*}" = file ] && [ "$(echo "${D_FP[$i]}" | cut -d: -f2)" = "${D_SHA[$i]}" ]; then act=unchanged
+    else
+      act=update
+      in_list "$d" ${upd[@]+"${upd[@]}"} || conflicts+=("$d exists; overwrite not authorized (needs --update $d)")
+      if dest_dirty "$cwd" "$d"; then
+        D_DIRTY[i]=1
+        in_list "$d" ${dirty[@]+"${dirty[@]}"} || conflicts+=("$d has uncommitted, untracked or ignored local state (or the project is not a git repository); needs explicit --accept-dirty $d")
+      fi
+    fi
+    D_ACT[i]="$act"
+    case "$s$d" in *.html*|*.htm*) grep -Eiq '(src|href)=["'\'']https?://' "$ws/$s" && echo "artifact_warning=$s references external http(s) resources (not standalone)";; esac
+    i=$((i+1))
+  done
+  [ "$total" -le $((MAX_DELIVER_FILES * MAX_DELIVER_FILE_BYTES)) ] || refuse "artifacts too large in total"
+  i=0
+  while [ "$i" -lt "$n" ]; do   # duplicate / file-vs-directory collisions inside the plan
+    j=0; while [ "$j" -lt "$n" ]; do
+      if [ "$i" -ne "$j" ]; then case "${D_DEST[$j]}/" in "${D_DEST[$i]}"/*) refuse "destination collision: ${D_DEST[$i]} vs ${D_DEST[$j]}";; esac; fi
+      j=$((j+1)); done
+    i=$((i+1)); done
+  for a in ${upd[@]+"${upd[@]}"} ${dirty[@]+"${dirty[@]}"}; do   # a typo must not silently authorize nothing
+    in_list "$a" ${D_DEST[@]+"${D_DEST[@]}"} || refuse "--update/--accept-dirty names a path that is not in this delivery: $a"
+  done
+  local plan_id; plan_id="$(i=0; while [ "$i" -lt "$n" ]; do echo "${D_ACT[$i]}|${D_DEST[$i]}|${D_SHA[$i]}|${D_FP[$i]}|${D_DIRTY[$i]}"; i=$((i+1)); done | sha)"
+  i=0; while [ "$i" -lt "$n" ]; do echo "plan=${D_ACT[$i]} ${D_DEST[$i]} (from ${D_SRC[$i]})"; i=$((i+1)); done
+  echo "plan_id=$plan_id"
+  if [ ${#conflicts[@]} -gt 0 ]; then
+    for a in "${conflicts[@]}"; do echo "conflict=$a"; done
+    need_approval "${#conflicts[@]} conflict(s); get the user's explicit approval, then re-run with the matching --update/--accept-dirty"
+  fi
+  if [ -n "$expect" ] && [ "$expect" != "$plan_id" ]; then need_approval "the destination changed since this plan was reviewed (expected plan_id $expect)"; fi
+  if [ "$dry" = 1 ]; then echo "RESULT: PLAN_OK (dry run; nothing modified)"; exit 0; fi
+
+  # ---- 2. snapshot, then re-validate immediately before the first write
+  local dd; dd="$(mktemp -d "$from/delivery.XXXXXX")" || die "cannot create delivery dir"; chmod 700 "$dd"; mkdir -m 700 "$dd/backup"
+  : > "$dd/dests"; i=0; while [ "$i" -lt "$n" ]; do echo "${prefix}${D_DEST[$i]}" >> "$dd/dests"; i=$((i+1)); done
+  after_plan_hook
+  i=0; while [ "$i" -lt "$n" ]; do
+    recheck_item "$i" "$cwd" || need_approval "destination changed between validation and delivery: ${D_DEST[$i]}"
+    i=$((i+1)); done
+  repo_snapshot "$cwd" > "$dd/before"   # taken right before the first write so only this delivery can be blamed for later differences
+
+  # ---- 3. apply (all-or-nothing)
+  D_CF=(); D_CD=(); D_RD=(); D_RB=(); D_RS=()
+  local created=() updated=() skipped=() dir comp acc tmp mode out
+  i=0; while [ "$i" -lt "$n" ]; do
+    d="${D_DEST[$i]}"; out="$cwd/$d"
+    if [ "${D_ACT[$i]}" = unchanged ]; then skipped+=("$d (identical content)"); i=$((i+1)); continue; fi
+    recheck_item "$i" "$cwd" || deliver_fail "destination changed during delivery: $d" "$dd/backup"
+    dir="$(dirname "$d")"; acc="$cwd"
+    if [ "$dir" != "." ]; then
+      local -a comps; IFS=/ read -r -a comps <<< "$dir"
+      for comp in "${comps[@]}"; do
+        acc="$acc/$comp"
+        if [ ! -e "$acc" ]; then mkdir -m 755 "$acc" 2>/dev/null || deliver_fail "cannot create directory $acc" "$dd/backup"; D_CD+=("$acc"); fi
+      done
+    fi
+    tmp="$(mktemp "$(dirname "$out")/.codex-consult.XXXXXX")" || deliver_fail "cannot create temp file next to $d" "$dd/backup"
+    if ! cp -- "$ws/${D_SRC[$i]}" "$tmp"; then rm -f "$tmp"; deliver_fail "copy failed for $d" "$dd/backup"; fi
+    if [ "${D_ACT[$i]}" = update ]; then
+      mode="$(echo "${D_FP[$i]}" | cut -d: -f3)"
+      if ! cp -p "$out" "$dd/backup/$i"; then rm -f "$tmp"; deliver_fail "cannot back up $d" "$dd/backup"; fi
+      chmod 600 "$dd/backup/$i"
+    else mode=644; fi
+    chmod "$mode" "$tmp"
+    if ! mv -f "$tmp" "$out"; then rm -f "$tmp"; deliver_fail "cannot write $d" "$dd/backup"; fi
+    if [ "${D_ACT[$i]}" = update ]; then D_RD+=("$out"); D_RB+=("$dd/backup/$i"); D_RS+=("$(echo "${D_FP[$i]}" | cut -d: -f2)"); updated+=("$d")
+    else D_CF+=("$out"); created+=("$d"); fi
+    [ "$(file_sha "$out")" = "${D_SHA[$i]}" ] || deliver_fail "verification failed for $d" "$dd/backup"
+    after_item_hook "$i" || deliver_fail "delivery interrupted after $d" "$dd/backup"
+    i=$((i+1)); done
+
+  # ---- 4. verify that only the authorized destinations changed
+  repo_snapshot "$cwd" > "$dd/after"
+  local integrity
+  if [ "$isgit" = 1 ]; then
+    for s in before after; do awk -F'\t' 'NR==FNR{d[$0]=1;next} !($1=="path" && ($3 in d))' "$dd/dests" "$dd/$s" > "$dd/$s.unrelated"; done
+    if cmp -s "$dd/before.unrelated" "$dd/after.unrelated"; then
+      integrity="only authorized destinations changed; branch, HEAD, index and unrelated working-tree changes preserved"
+    else
+      echo "repo_integrity=CHANGED-UNAUTHORIZED (a path outside the authorized destinations changed; rolling back this delivery)"
+      deliver_fail "unauthorized repository change detected" "$dd/backup"
+    fi
+  else integrity="not verified (project is not a git repository); only the named destinations were written"; fi
+
+  for a in ${created[@]+"${created[@]}"}; do echo "created=$a"; done
+  for a in ${updated[@]+"${updated[@]}"}; do echo "updated=$a"; done
+  for a in ${skipped[@]+"${skipped[@]}"}; do echo "skipped=$a"; done
+  [ ${#updated[@]} -gt 0 ] && echo "backup_dir=$dd/backup (originals of updated files; removed by cleanup)"
+  echo "repo_integrity=$integrity"
+  [ "$isgit" = 1 ] && echo "unrelated_state=preserved (nothing staged, committed, reset or switched)"
+  echo "review=open Source Control in VS Code, or run: git status && git diff"
+  echo "RESULT: OK"
+}
+
+[ -n "${CODEX_CONSULT_SOURCE_ONLY:-}" ] && return 0 2>/dev/null
+case "${1:-}" in
+  preflight) preflight;;
+  run) shift; run "$@";;
+  deliver) shift; deliver "$@";;
+  cleanup) shift; cleanup "${1:-}";;
+  version) echo "$BRIDGE_VERSION";;
+  *) echo "usage: codex-consult {preflight|run|deliver|cleanup|version}" >&2; exit 64;;
+esac

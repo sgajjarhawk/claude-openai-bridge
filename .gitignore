@@ -1,0 +1,16 @@
+# credentials / local config
+.env
+.env.*
+*.pem
+*.key
+auth.json
+.codex/
+.claude/settings.local.json
+# logs, temp, generated output
+*.log
+openai-consult.*/
+bridge-test.*/
+tmp/
+test-output/
+.DS_Store
+.release/
