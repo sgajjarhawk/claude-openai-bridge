@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900"
-     viewBox="0 0 1600 900" role="img" aria-labelledby="title description">
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1130"
+     viewBox="0 0 1600 1130" role="img" aria-labelledby="title description">
   <title id="title">How it works — Claude OpenAI Bridge</title>
   <desc id="description">
     You start in Claude Code. The openai-consult skill supplies model instructions.
@@ -8,7 +8,9 @@
     Context crosses the network to OpenAI with your consent. Codex writes the
     untrusted response to last-message.txt. Claude independently evaluates the
     response and brings verified facts, disagreements, and risks back to you.
-    You approve scope with Claude.
+    You approve scope with Claude. When you name a destination, artifact mode runs
+    Codex in an isolated temporary workspace, and the deliver step validates and copies
+    only the named files into your repository, all-or-nothing with backup and rollback.
   </desc>
 
   <defs>
@@ -43,7 +45,7 @@
     </style>
   </defs>
 
-  <rect width="1600" height="900" fill="#fff"/>
+  <rect width="1600" height="1130" fill="#fff"/>
 
   <g aria-label="Title and legend">
     <text class="project" x="72" y="64">Claude OpenAI Bridge</text>
@@ -85,15 +87,16 @@
 
     <rect class="code" x="739" y="345" width="251" height="152" rx="14"/>
     <text class="title" x="759" y="382">bin/codex-consult</text>
-    <text class="detail code-text" x="759" y="409">Preflight</text>
+    <text class="detail code-text" x="759" y="409">Enforced in code</text>
     <text class="detail" x="759" y="436">Requires ChatGPT sign-in</text>
-    <text class="detail" x="759" y="459">Blocks billing overrides</text>
-    <text class="detail" x="759" y="480">(API key or base URL)</text>
+    <text class="detail" x="759" y="459">Blocks API key / base URL</text>
+    <text class="detail" x="759" y="480">Checks git state after the run</text>
 
     <rect class="card" x="1030" y="345" width="224" height="152" rx="14"/>
     <text class="title" x="1050" y="390">codex exec</text>
-    <text class="detail" x="1050" y="422">Sandboxed execution</text>
-    <text class="detail" x="1050" y="450">600 s cap via helper</text>
+    <text class="detail" x="1050" y="422">read-only: consult</text>
+    <text class="detail" x="1050" y="445">workspace-write: artifact</text>
+    <text class="detail" x="1050" y="468">600 s default cap</text>
 
     <rect class="card" x="1376" y="345" width="152" height="152" rx="14"/>
     <text class="title" x="1452" y="434" text-anchor="middle">OpenAI</text>
@@ -116,9 +119,10 @@
     <text class="title" x="1050" y="641">last-message.txt</text>
     <text class="detail" x="1050" y="674">Written by Codex CLI</text>
 
-    <rect class="card" x="487" y="592" width="390" height="116" rx="14"/>
+    <rect class="model" x="487" y="592" width="390" height="116" rx="14"/>
     <text class="title" x="507" y="641">Claude’s independent evaluation</text>
     <text class="detail" x="507" y="674">Verified facts / disagreements / risks</text>
+    <text class="detail model-text" x="507" y="696">Model-followed</text>
   </g>
 
   <g aria-label="User scope approval">
@@ -127,6 +131,35 @@
     <text class="label" x="240" y="262" text-anchor="middle">You approve scope</text>
   </g>
 
-  <path d="M 72,800 H 1528" fill="none" stroke="#dce2ea"/>
-  <text class="footer" x="72" y="846">One skill file + one helper script. No MCP server, daemon, database or API key.</text>
+  <g aria-label="Controlled in-project delivery">
+    <text class="zone" x="72" y="812">CONTROLLED DELIVERY · ONLY WHEN YOU NAME A DESTINATION</text>
+    <path d="M 72,826 H 1528" fill="none" stroke="#dce2ea"/>
+
+    <path class="arrow" d="M 437,925 H 480"/>
+    <path class="arrow" d="M 897,925 H 940"/>
+
+    <rect class="card" x="72" y="850" width="365" height="150" rx="14"/>
+    <text class="title" x="92" y="888">1 · Artifact mode</text>
+    <text class="detail" x="92" y="915">Codex writes in a private temp</text>
+    <text class="detail" x="92" y="936">workspace outside your repo</text>
+    <text class="detail" x="92" y="957">Only named, secret-screened</text>
+    <text class="detail" x="92" y="978">evidence files are copied in</text>
+
+    <rect class="code" x="487" y="850" width="410" height="150" rx="14"/>
+    <text class="title" x="507" y="888">2 · codex-consult deliver</text>
+    <text class="detail code-text" x="507" y="915">Validates the whole plan first</text>
+    <text class="detail" x="507" y="941">Paths, symlinks, secrets, size caps</text>
+    <text class="detail" x="507" y="964">Refuses Git metadata, tool/CI config</text>
+    <text class="detail" x="507" y="985">Overwrite: --update · dirty: --accept-dirty</text>
+
+    <rect class="code" x="947" y="850" width="581" height="150" rx="14"/>
+    <text class="title" x="967" y="888">3 · Your repo, current branch</text>
+    <text class="detail code-text" x="967" y="915">Only the named files, all-or-nothing</text>
+    <text class="detail" x="967" y="941">Backup + rollback; unrelated changes verified</text>
+    <text class="detail" x="967" y="964">Never stages, commits, resets or switches</text>
+    <text class="detail" x="967" y="985">Review in Source Control / git diff</text>
+  </g>
+
+  <path d="M 72,1030 H 1528" fill="none" stroke="#dce2ea"/>
+  <text class="footer" x="72" y="1076">One skill file + one helper script. No MCP server, daemon, database or API key.</text>
 </svg>
