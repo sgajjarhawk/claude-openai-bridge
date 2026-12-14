@@ -45,12 +45,14 @@ flowchart LR
   U[You] --> C[Claude Code session]
   C -->|skill: openai-consult| H[codex-consult helper]
   H -->|preflight: ChatGPT auth, no billing overrides| X[codex exec<br/>sandboxed, 600s cap]
-  X --> O[OpenAI]
-  O --> X --> H --> C
+  X -->|context sent with consent| O[OpenAI]
+  O --> X -->|untrusted last-message.txt| H --> C
   C -->|verified facts / disagreements / risks| U
   U -->|approves scope| C
+  X -.->|artifact mode: files in temp workspace outside repo| W[Isolated workspace]
+  W -.->|deliver: validate, all-or-nothing, rollback| R[Your repo, current branch]
 ```
-One skill file + one helper script. No MCP server, daemon, database or API key. Details: [architecture](docs/architecture.md).
+Solid path: read-only consultation. Dotted path: artifact generation and controlled delivery, used only when you name a destination. Codex never writes to your repo; the `deliver` step does, for named files only, and never stages or commits. One skill file + one helper script. No MCP server, daemon, database or API key. Details: [architecture](docs/architecture.md).
 
 ## Authentication and billing
 Uses your existing ChatGPT sign-in via the official Codex CLI. The helper **fails closed** if `codex login status` isn't "Logged in using ChatGPT", or if API-key/base-URL overrides are present (env or Codex config). It never reads or prints credentials. Plan eligibility, usage limits and any account-level billing behavior depend on your account and OpenAI's current terms, which this project can't verify or control. No unlimited-usage or zero-cost claim is made.
